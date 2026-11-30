@@ -19,24 +19,21 @@
 #------------------------------------------------------------------------------
 fits_folder: "spectra"
 fits_fn_base: "rvs_spectra"
-fits_label: "APOGEE_DR17"
+fits_label: "APOGEE_DR17_SNR25"
 
 #------------------------------------------------------------------------------
 # Gaia + RVS spectra Quality Cuts
 #------------------------------------------------------------------------------
 # Whether we enforce a cut on RUWE
 ruwe_threshold: 1.4
-enforce_ruwe: True
-
-# Spectra quality cuts
-min_rvs_snr: 100
+enforce_ruwe: True                  # UNUSED
 
 # Parallax quality cuts
-min_gaia_parallax_over_error: 20
-allow_negative_parallaxes: False
+min_gaia_parallax_over_error: 20    # UNUSED, done when ingesting spectra
+allow_negative_parallaxes: False    # UNUSED
 
 # Whether to mask emission fetures
-do_mask_Ca_emission: True
+do_mask_Ca_emission: True           # UNUSED
 emission_sigma_to_mask: 2
 Ca_triplet_windows:
 #  - [850.0, 850.1]
@@ -47,17 +44,18 @@ wing_width_nm: 0.05
 #------------------------------------------------------------------------------
 # APOGEE Quality Cuts
 #------------------------------------------------------------------------------
-# Spectra quality cuts
-min_apogee_snr: 100
-max_apogee_vsini: 25
+# Spectra quality cuts, allowing for a lower-SNR threshold for metal poor stars
+min_apogee_snr_Fe_H_rich: 100
+min_apogee_snr_Fe_H_poor: 70
+apogee_snr_threshold: -1.0
 
-# Parameter uncertainties
+max_apogee_vsini: 25                # UNUSED
 
 # APOGEE flags
-APOGEE_ASPCAPFLAG: 1
-APOGEE_PARAMFLAG: 1
-APOGEE_STARFLAG: 1
-APOGEE_RV_FLAG: 1
+APOGEE_ASPCAPFLAG: 1                # UNUSED
+APOGEE_PARAMFLAG: 1                 # UNUSED
+APOGEE_STARFLAG: 1                  # UNUSED
+APOGEE_RV_FLAG: 1                   # UNUSED
 
 # We ensure that these APOGEE parameters flags == 0. Note that doing this for
 # the logg flag removes anything spectroscopically identified as RGB or RC.
@@ -67,5 +65,18 @@ param_flags_to_check: ["TEFF_FLAG",]
 # Abundance Priorities + abundances to determine labels for
 #------------------------------------------------------------------------------
 # Abundance labels to compute, e.g. ['Fe_H', 'Ti_Fe'].
+# Contursi+21 has the following lines: 
+#  [Na I: 1, Mg I: 1, Si I: 29, S I: 13, Ca I: 4, Ca II: 3, Ti I: 16, Ti II: 1,
+#   Cr I: 4, Mn I: 5, Fe I: 72, Fe II: 2, Co I: 5, Ni I: 6, Sm II: 1]
+# APOGEE DR17 has the following abundances:
+#  [C, CI, N, O, Na, Mg, Al, Si, P, S, K, Ca, Ti, TiII, V, Cr, Mn, Fe, Co, Ni,
+#   Cu, Ge, Rb, Ce, Nd, Yb, C13]
 base_labels: ["teff", "logg", "Fe_H",]
-abundance_labels: ["Ti_Fe", "Ca_Fe", "Si_Fe",]
+abundance_labels: ["Ti_Fe", "Ca_Fe", "Si_Fe", "Ni_Fe", "Ce_Fe",]
+X_Fe_max_sigma: [0.1, 0.1, 0.1, 0.1, 0.1]
+
+#------------------------------------------------------------------------------
+# Plotting
+#------------------------------------------------------------------------------
+# Whether to plot RVS spectra of all candidate stars 
+do_plot_spectra: False

@@ -13,6 +13,7 @@ This is part of a series of Cannon scripts in scripts_gaia/:
 
 The parameters for this script can be found in label_settings_gaia_rvs.yml.
 """
+import sys
 import numpy as np
 import pandas as pd
 from tqdm import tqdm
@@ -29,7 +30,8 @@ from astropy.stats import sigma_clip
 def prepare_labels(
     obs_tab,
     base_labels,
-    abundance_labels,):
+    abundance_labels,
+    X_Fe_max_sigma,):
     """Prepare our set of training labels (currently only from APOGEE) and add
     new columns to obs_tab in the Stannon-expected format. The columns added
     are: ['label_adopt_<>', 'label_adopt_sigma_<>', 'label_adopt_var_<>',
@@ -47,11 +49,18 @@ def prepare_labels(
         Base (e.g. ['teff', 'logg', 'Fe_H']) and abundance labels (e.g. 
         ['Ti_Fe', 'Ca_Fe', 'Si_Fe']) to collate for each star.
 
+    X_Fe_max_sigma: float array
+        Max allowable sigma_[X/Fe] for each abundance term, of shape [N_abund].
+
     Updated
     -------
     obs_tab: DataFrame
         New columns added to DataFrame corresponding to adopted labels.
     """
+    # Error checking
+    if len(abundance_labels) != len(X_Fe_max_sigma):
+        raise ValueError("# [X/Fe] labels != max sigmas.")
+
     # Initialise for convenience
     labels = base_labels + abundance_labels
     n_labels = len(labels)
@@ -87,6 +96,13 @@ def prepare_labels(
         obs_tab["label_source_{}".format(label)] = \
             pd.Series(label_sources[:,label_i], index=obs_tab.index)
 
+    # Now check that all [X/Fe] labels are above our threshold values
+    X_Fe_sigma_below_threshold = np.full( (n_stars, n_labels-3), False)
+
+    for X_Fe_i, X_Fe in enumerate(labels[3:]):
+        X_Fe_sigma_below_threshold[:, X_Fe_i] = \
+            label_sigmas[:, X_Fe_i+3] < X_Fe_max_sigma[X_Fe_i]
+
     # Assign masks
     has_base_label_set = np.any(
         ~np.logical_or(np.isnan(label_values[:,:3]), 
@@ -96,16 +112,21 @@ def prepare_labels(
             ~np.logical_or(np.isnan(label_values), 
                            np.isnan(label_sigmas)), axis=1)
 
+    has_quality_X_Fe_labels = np.all(X_Fe_sigma_below_threshold, axis=1)
+
     # Add corresponding mask to the dataframe
     obs_tab["has_base_label_set"] = \
         pd.Series(has_base_label_set, index=obs_tab.index)
     obs_tab["has_complete_label_set"] = \
         pd.Series(has_complete_label_set, index=obs_tab.index)
+    obs_tab["has_quality_X_Fe_labels"] = \
+        pd.Series(has_quality_X_Fe_labels, index=obs_tab.index)
 
     # Compute the final mask
-    icb = np.logical_and(
+    icb = np.all([
         obs_tab["is_candidate_benchmark"].values,
-        obs_tab["has_complete_label_set"].values,)
+        obs_tab["has_complete_label_set"].values,
+        obs_tab["has_quality_X_Fe_labels"].values,], axis=0)
 
     obs_tab["is_cannon_benchmark"] = pd.Series(icb, index=obs_tab.index)
 
@@ -234,12 +255,17 @@ obs_tab["M_G"] = pd.Series(M_G, index=obs_tab.index)
 # APOGEE bitmasks
 apogee_target_bitmask = obs_tab["APOGEE_TARGET1"].values.astype(np.int32)
 apogee_star_bitmask = obs_tab["STARFLAG"].values.astype(np.int32)
-apogee_snr = obs_tab["SNR"].values
 
 # Gaia flags
 ruwe = obs_tab["ruwe"].values
 
-# Compute Ca triplet emission
+# Grab SNR and [Fe/H] for convenience
+apogee_snr = obs_tab["SNR"].values
+apogee_Fe_H = obs_tab["FE_H"].values
+
+#=============================================
+# Masking Ca triplet emission
+#=============================================
 has_Ca_triplet_emission = flag_Ca_triplet_emission(
     wave_1D=wave,
     spectra_2D=spectra_2D,
@@ -250,6 +276,9 @@ has_Ca_triplet_emission = flag_Ca_triplet_emission(
 obs_tab["has_Ca_triplet_emission"] = \
     pd.Series(has_Ca_triplet_emission, index=obs_tab.index)
 
+#=============================================
+# APOGEE bitmasks
+#=============================================
 # Create mask ensuring that all (relevant) APOGEE parameters are unflagged. The
 # parameter flags are: ['TEFF_FLAG', 'LOGG_FLAG', 'LOGVMICRO_FLAG', 'M_H_FLAG',
 # 'C_M_FLAG', 'N_M_FLAG', 'ALPHA_M_FLAG', 'LGVSINI_FLAG', 'PARAM_O_FLAG'].
@@ -269,14 +298,36 @@ for X_Fe in ls.abundance_labels:
 # TODO: passed_quality_cuts column
 pass
 
-# Create a mask for what we'll consider a candidate training star
+#=============================================
+# APOGEE SNR
+#=============================================
+# One mask for [Fe/H] rich stars using the metal-rich SNR threshold
+passes_snr_cut_Fe_H_rich = np.logical_and(
+    apogee_Fe_H >= ls.apogee_snr_threshold, 
+    apogee_snr >=  ls.min_apogee_snr_Fe_H_rich)
+
+# And another for [Fe/H] poor stars using the metal-poor SNR threshold
+passes_snr_cut_Fe_H_poor = np.logical_and(
+    apogee_Fe_H < ls.apogee_snr_threshold,
+     apogee_snr >=  ls.min_apogee_snr_Fe_H_poor)
+
+# Combine these two masks
+passes_apogee_snr_cuts = np.full(obs_tab.shape[0], False)
+passes_apogee_snr_cuts[passes_snr_cut_Fe_H_rich] = True
+passes_apogee_snr_cuts[passes_snr_cut_Fe_H_poor] = True
+
+#=============================================
+# Combining all our quality cuts
+#=============================================
+# Create a global mask for what we'll consider a candidate training star
 is_candidate_benchmark = np.all([
     apogee_target_bitmask == 0,
     apogee_star_bitmask == 0,
     has_reliable_params,
     has_reliable_X_Fe,
-    apogee_snr >= ls.min_apogee_snr,
+    passes_apogee_snr_cuts,
     ~has_Ca_triplet_emission,
+    apogee_Fe_H != 1E20,
     ruwe < ls.ruwe_threshold,], axis=0)
 
 # Save this mask back to table
@@ -284,7 +335,7 @@ obs_tab["is_candidate_benchmark"] = \
     pd.Series(is_candidate_benchmark, index=obs_tab.index)
 
 # Format labels
-prepare_labels(obs_tab, ls.base_labels, ls.abundance_labels)
+prepare_labels(obs_tab, ls.base_labels, ls.abundance_labels, ls.X_Fe_max_sigma)
 
 pu.save_fits_table(
     extension="OBS_TAB",
@@ -313,8 +364,34 @@ bp_rp_max = np.nanmax(bp_rp_all)
 cmap = cm.get_cmap("magma")
 
 #=========================================
-# Plot #1: spectra colour-coded by BP-RP
+# Plot #1: CMD colour-coded by [Fe/H]
 #=========================================
+M_G = obs_tab_bm["M_G"].values
+Fe_Hs = obs_tab_bm["FE_H"].values
+
+fig_cmd, axis_cmd = plt.subplots(1, figsize=(8,6))
+sc = axis_cmd.scatter(x=bp_rp_all, y=M_G, c=Fe_Hs, cmap="cividis")
+
+cb = fig_cmd.colorbar(sc, ax=axis_cmd,)
+cb.ax.set_title("[Fe/H]")
+
+axis_cmd.set_xlabel(r"$BP-RP$")
+axis_cmd.set_ylabel(r"$M_G$")
+
+axis_cmd.set_title(r"$N_{{\rm stars}}={:0.0f}$".format(N_BM))
+
+axis_cmd.set_ylim(13, -5)
+fig_cmd.tight_layout()
+fig_cmd.savefig("plots/gaia_rvs_selected_cmd_{}.pdf".format(N_BM))
+fig_cmd.savefig("plots/gaia_rvs_selected_cmd_{}.png".format(N_BM), dpi=400)
+
+#=========================================
+# Plot #2: spectra colour-coded by BP-RP
+#=========================================
+# Option to not plot spectra, since this could be many 10ks of stars
+if not ls.do_plot_spectra:
+    sys.exit()
+
 plt.close("all")
 
 fig_spec, axis_spec = plt.subplots(1, figsize=(18,8))
@@ -399,25 +476,3 @@ for legobj in leg.legendHandles:
 
 fig_spec.savefig("plots/gaia_rvs_selected_spectra_{}.pdf".format(N_BM))
 fig_spec.savefig("plots/gaia_rvs_selected_spectra_{}.png".format(N_BM),dpi=400)
-
-#=========================================
-# Plot #2: CMD colour-coded by [Fe/H]
-#=========================================
-M_G = obs_tab_bm["M_G"].values
-Fe_Hs = obs_tab_bm["FE_H"].values
-
-fig_cmd, axis_cmd = plt.subplots(1, figsize=(8,6))
-sc = axis_cmd.scatter(x=bp_rp_all, y=M_G, c=Fe_Hs, cmap="cividis")
-
-cb = fig_cmd.colorbar(sc, ax=axis_cmd,)
-cb.ax.set_title("[Fe/H]")
-
-axis_cmd.set_xlabel(r"$BP-RP$")
-axis_cmd.set_ylabel(r"$M_G$")
-
-axis_cmd.set_title(r"$N_{{\rm stars}}={:0.0f}$".format(N_BM))
-
-axis_cmd.set_ylim(13, -5)
-fig_cmd.tight_layout()
-fig_cmd.savefig("plots/gaia_rvs_selected_cmd_{}.pdf".format(N_BM))
-fig_cmd.savefig("plots/gaia_rvs_selected_cmd_{}.png".format(N_BM), dpi=400)
