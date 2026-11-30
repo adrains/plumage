@@ -17,8 +17,8 @@ RVS_WAVE_MAX = 870
 RVS_WAVE_DELTA = 0.01
 
 # Import settings (TODO: move to YAML settings file)
-MIN_SNR = 40
-MIN_PARALLAX_OVER_ERROR = 20
+MIN_SNR = 25
+MIN_PARALLAX_OVER_ERROR = 10
 
 # Settings for applying cuts to the CMD
 DO_APPLY_CMD_LIMIS = True
@@ -26,7 +26,7 @@ BP_RP_BOUNDS = (0.8, 2.5)
 M_G_BOUNDS = (-4, 4)
 
 # If True, we require stars to have been observed by *both* APOGEE and Gaia
-ONLY_KEEP_TARGETS_IN_APOGEE = True
+ONLY_KEEP_TARGETS_IN_APOGEE = False
 
 # -----------------------------------------------------------------------------
 # Functions
@@ -391,6 +391,7 @@ if machine == "future":
     gaia_fits_fn = "/Users/adamrains/data/all_rvs-result.fits"
     apogee_fits_fn = "/Users/adamrains/data/allStarLite-dr17-synspec_rev1.fits"
     fits_save_path = "spectra/"
+    vb21_gc_membership_fn = "data/vb21.fits"
 
 elif machine == "motley.anu.edu.au":
     rvs_folder = "/priv/mulga2/arains/gaia_rvs/"
@@ -398,6 +399,7 @@ elif machine == "motley.anu.edu.au":
     apogee_fits_fn = \
         "/priv/mulga2/arains/gaia_rvs/allStarLite-dr17-synspec_rev1.fits"
     fits_save_path = "/priv/mulga2/arains/gaia_rvs/"
+    vb21_gc_membership_fn = "/priv/mulga2/arains/gaia_rvs/vb21.fits"
 
 # Import the spectra
 print("Ingesting Gaia RVS spectra...")
@@ -415,6 +417,24 @@ with fits.open(gaia_fits_fn, mode="readonly") as fits_file:
 print("Crossmatching Gaia...")
 # Crossmatch spectra with main Gaia catalogue
 gaia_df_cm = rvs_df.join(other=gaia_df, on="source_id", rsuffix="_2")
+
+#-----------------------------------
+# Crossmatch with Vasiliev & Baumgardt 2021 GC membership
+#-----------------------------------
+with fits.open(vb21_gc_membership_fn, mode="readonly") as fits_file:
+    # Import table and convert to pandas dataframe with str source_id col
+    vb21_df = Table(fits_file[1].data).to_pandas().astype({"source_id":str})
+
+    vb21_df.set_index("source_id", inplace=True)
+
+    # Select only VB21 columns
+    cols_dict = {
+        "memberprob":"vb21_memberprob", "cluster_name":"vb21_cluster_name"}
+    vb21_df = vb21_df[cols_dict.keys()]
+    vb21_df.rename(columns=cols_dict, inplace=True)
+
+# Crossmatch
+gaia_df_cm = gaia_df_cm.join(other=vb21_df, on="source_id",)
 
 #-----------------------------------
 # TODO: crossmatch with Bailer-Jones
