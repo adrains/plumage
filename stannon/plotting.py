@@ -3,8 +3,10 @@
 import os
 import numpy as np
 import pandas as pd
+from astropy.io import fits
 import matplotlib.cm as cm
 import matplotlib.pyplot as plt
+from astropy.table import Table
 import plumage.plotting as pplt
 import matplotlib.ticker as plticker
 from collections import OrderedDict
@@ -1422,6 +1424,10 @@ def plot_spectra_comparison(
     ----------
     TODO
 
+    star_name_col: str, default: 'simbad_name'
+        Column name to use for annotating the star name. If None, we use the
+        index instead.
+
     plot_folder: str, default: "plots/"
         Folder to save plots to. By default just a subdirectory called plots.
     """
@@ -1553,8 +1559,15 @@ def plot_spectra_comparison(
         star_txt = (
             r"{}, $T_{{\rm eff}}={:0.0f}\,$K, "
             r"[Fe/H]$ = ${:+.2f}, $(BP-RP)={:0.2f}$")
+
+        # Option to allow using the index column
+        if star_name_col is None:
+            name = obs_join.loc[source_id].name
+        else: 
+            name = obs_join.loc[source_id][star_name_col]
+        
         star_txt = star_txt.format(
-            obs_join.loc[source_id][star_name_col],
+            name,
             labels[0],
             labels[2],
             obs_join.loc[source_id][bp_rp_col],)
@@ -2973,4 +2986,251 @@ def plot_chi2_hists(
 
     plt.savefig("{}.pdf".format(plot_fn))
     plt.savefig("{}.png".format(plot_fn), dpi=300)
-        
+
+
+def plot_cluster_chemical_recovery(
+    sm,
+    obs_join,
+    label_pred,
+    e_label_pred,
+    chi2_all,
+    n_cols=3,
+    figsize=(16,8),
+    gc_Fe_H_catalogue_fn="data/GC_parameters_VAC-v1_1.fits",
+    plot_folder="plots/",):
+    """Multi-panel chemistry diagnostic plot of predicted labels for globular
+    cluster stars. The first row is 3x CMDs, with colour bars of [Fe/H], SNR,
+    and chi^2 respectively. All other panels are then [Fe/H] or [X/Fe] as a 
+    function of BP-RP, all colour-coded by chi^2. The [Fe/H] panel plots the
+    expected [Fe/H] +/- sigma from the APOGEE VAC.
+
+    Parameters
+    ----------
+    sm: Stannon object
+        Trained Stannon object.
+
+    obs_join: pandas DataFrame
+        Dataframe of stellar properties.
+
+    label_pred, e_label_pred: 2D numpy array
+        Predicted label values and uncertainty arrays of shape 
+        [n_star, n_label].
+
+    chi2_all: 1D numpy array
+        chi^2 associated with predicted labels, of shape [n_star].
+
+    n_cols: int, default: 3
+        Number of columns for the plot.
+
+    figsize: float tuple, default: (16, 8)
+        Size of the figure.
+
+    gc_Fe_H_catalogue_fn: str, default: 'data/GC_parameters_VAC-v1_1.fits'
+        Path to the APOGEE Schiavon+24 GC VAC fits file.
+
+    plot_folder: str, default: "plots/"
+        Folder to save plots to. By default just a subdirectory called plots.
+    """
+    # Close all previous plots, but we'll keep all the new cluster plots open.
+    plt.close("all")
+
+    # Grab the sample of GCs
+    clusters = set(obs_join["vb21_cluster_name"].values)
+
+    """
+    # Import cluster [Fe/H] reference. We only care about 'Part II', so we skip
+    # all lines above and below this. We've also removed any spaces in the GC
+    # names to simplify the delim_whitespace based import.
+    # https://physics.mcmaster.ca/~harris/mwgc.dat
+    h10_gc_df = pd.read_csv(
+        gc_Fe_H_catalogue_fn,
+        skiprows=250,
+        skipfooter=183,
+        delim_whitespace=True,
+        index_col="ID",
+        engine="python",)
+    """
+
+    # Open the APOGEE VAC of GC properties (Schiavon+24), which we use for
+    # their reported [Fe/H] on the APOGEE scale, which should be the same as
+    # our Cannon model:
+    # https://www.sdss4.org/dr17/data_access/value-added-catalogs/
+    # ?vac_id=apogee-globular-cluster-members-catalog
+    with fits.open(gc_Fe_H_catalogue_fn) as fits_file:
+        gc_tab = Table(fits_file[1].data)
+        gc_df = gc_tab.to_pandas()
+        gc_df.set_index("GC_name", inplace=True)
+
+    for cluster in clusters:
+        # Create a mask of the stars in this GC
+        cm = obs_join["vb21_cluster_name"].values == cluster
+
+        # To grab the GC [Fe/H] from Schiavon+24, we need to format the names
+        # such that they're the same. We need to remove underscores, and if
+        # necessary add a leading '0' to the NGC numbers.
+        gc_name_fmt = cluster.split("_")[0] + cluster.split("_")[1]
+
+        # Add leading zero if necessary
+        if "NGC" in gc_name_fmt and len(gc_name_fmt) < 7:
+            gc_name_fmt = gc_name_fmt.replace("NGC", "NGC0")
+
+        if gc_name_fmt in gc_df.index.values:
+            gc_Fe_H = gc_df.loc[gc_name_fmt]["Fe_H_med"]
+            gc_e_Fe_H = gc_df.loc[gc_name_fmt]["Fe_H_sig"]
+        else:
+            gc_Fe_H = np.nan
+            gc_e_Fe_H = np.nan
+
+        # Grab arrays for x/y/colour bars
+        bp_rp = obs_join["bp_rp"].values[cm]
+        M_G = obs_join["M_G"].values[cm]
+        Fe_H = label_pred[cm,2]
+        snr = obs_join["rvs_snr"].values[cm]
+        chi2 = chi2_all[cm]
+
+        n_panels = sm.L - 2 + 3
+
+        fig, axes = plt.subplots(
+            nrows=int(np.ceil(n_panels/n_cols)),
+            ncols=n_cols,
+            figsize=figsize,
+            sharex=True,)
+
+        fig.subplots_adjust(
+            left=0.075,
+            bottom=0.075,
+            right=0.98,
+            top=0.95,
+            hspace=0.15,
+            wspace=0.15)
+
+        axes = axes.flatten()
+
+        # ---------------------------------------------------------------------
+        # Plot CMD
+        # ---------------------------------------------------------------------
+        cbvs = [Fe_H, snr, chi2]
+        cb_lbls = ["[Fe/H]", "SNR", r"$\chi^2$"]
+        cmaps = ["viridis", "plasma", "cividis"]
+        for cmd_i, (cbv, cb_lbl, cmap) in enumerate(zip(cbvs, cb_lbls, cmaps)):
+            scatter = axes[cmd_i].scatter(
+                bp_rp, 
+                M_G,
+                c=cbv,
+                alpha=0.9,
+                cmap=cmap,)
+            
+            cb = fig.colorbar(scatter, ax=axes[cmd_i])
+            cb.ax.set_title(cb_lbl)
+            
+            # Flip magnitude axis
+            ymin, ymax = axes[cmd_i].get_ylim()
+            axes[cmd_i].set_ylim((ymax, ymin))
+
+            axes[cmd_i].set_ylabel(r"$M_G$", fontsize="large")
+
+        # ---------------------------------------------------------------------
+        # Plot chemistry
+        # ---------------------------------------------------------------------
+        # Plot one panel for each chemical dimension in our Cannon model
+        for species_i in range(sm.L-2):
+            panel_i = 3 + species_i
+            lbl_i = 2+species_i
+            species = "[{}]".format(sm.label_names[lbl_i].replace("_", "/"))
+            chem = label_pred[cm,lbl_i]
+            e_chem = e_label_pred[cm,lbl_i]
+
+            axes[panel_i].errorbar(
+                x=bp_rp,
+                y=chem,
+                yerr=e_chem,
+                label=species,
+                zorder=0,
+                linestyle="",
+                ecolor="k",
+                elinewidth=0.2,
+                capsize=1.5,)
+
+            scatter = axes[panel_i].scatter(
+                bp_rp, 
+                chem,
+                c=chi2,
+                alpha=0.9,
+                zorder=1,
+                cmap="cividis",)
+
+            # Add text for the median +/- std of our Cannon labels.
+            label = r"{}$={:0.2f}\pm{:0.2f}$".format(
+                species, np.nanmedian(chem), np.nanstd(chem))
+
+            axes[panel_i].text(
+                x=0.5,
+                y=0.10,
+                s=label,
+                horizontalalignment="center",
+                verticalalignment="center",
+                transform=axes[panel_i].transAxes,)
+
+            axes[panel_i].set_ylabel(species)
+            cb = fig.colorbar(scatter, ax=axes[panel_i])
+            cb.ax.set_title(r"$\chi^2$")
+
+        # Now for the [Fe/H] panel specifically, plot the expected cluster 
+        # [Fe/H] from Schiavon+24 as a horizontal line with shaded region
+        # denoting the uncertainties.
+        axes[3].hlines(
+            y=gc_Fe_H,
+            xmin=np.nanmin(bp_rp),
+            xmax=np.nanmax(bp_rp),
+            linestyles="--",
+            colors="k",
+            linewidth=0.5,)
+
+        axes[3].fill_between(
+            x=[np.nanmin(bp_rp), np.nanmax(bp_rp)],
+            y1=gc_Fe_H+gc_e_Fe_H,
+            y2=gc_Fe_H-gc_e_Fe_H,
+            color="grey",
+            zorder=-1,
+            alpha=0.5,)
+
+        Fe_H_label = \
+            r"[Fe/H]$_{{\rm Schiavon+24}}={:0.2f}\pm{:0.2f}$".format(
+                gc_Fe_H, gc_e_Fe_H)
+
+        axes[3].text(
+            x=0.05,
+            y=0.95,
+            s=Fe_H_label,
+            fontsize="small",
+            horizontalalignment="left",
+            verticalalignment="center",
+            transform=axes[3].transAxes,)
+
+        # Add the (formatted) cluster name to the top of the plot
+        cs = cluster.split("_")
+        if len(cs) == 2:
+            cluster_fmt = cs[0] + cs[1]
+        elif len(cs) == 3:
+            cluster_fmt = cs[0] + cs[1] + " ({})".format(cs[2])
+        elif len(cs) == 4:
+            cluster_fmt = cs[0] + cs[1] + " ({}{})".format(cs[2], cs[3])
+        else:
+            raise Exception("Unexpected cluster name format!")
+
+        fig.suptitle(cluster_fmt)
+
+        # Add BP-RP labels only to the bottom three panels
+        for panel_i in [-3,-2,-1]:
+            axes[panel_i].set_xlabel(r"$BP-RP$", fontsize="large")
+
+        # Save plot
+        if not os.path.isdir(plot_folder):
+            os.mkdir(plot_folder)
+    
+        plot_fn = os.path.join(
+            plot_folder,
+            "cluster_chemical_recovery_{}".format(gc_name_fmt))
+    
+        plt.savefig("{}.pdf".format(plot_fn))
+        plt.savefig("{}.png".format(plot_fn), dpi=300)
