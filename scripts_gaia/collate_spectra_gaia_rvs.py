@@ -1,4 +1,6 @@
-"""Initial working script for APOGEE + Gaia RVS crossmatch.
+"""Script to prepare a collated fits file of the Gaia source catalogue, RVS
+spectra, and APOGEE stellar parameters. This script works with either Gaia DR3
+or DR4, though there are differences between the two implementations.
 """
 import os
 import socket
@@ -10,23 +12,49 @@ from astropy.io import fits
 from astropy.table import Table
 from collections import Counter
 
+# Option to import either DR3 or DR4
+GAIA_DATA_RELEASE = 4
+
 # Gaia RVS wavelength scale settings
-N_RVS_PX = 2401
-RVS_WAVE_MIN = 846
-RVS_WAVE_MAX = 870
-RVS_WAVE_DELTA = 0.01
+if GAIA_DATA_RELEASE == 3:
+    N_RVS_PX = 2401
+    RVS_WAVE_MIN = 846
+    RVS_WAVE_MAX = 870
+    RVS_WAVE_DELTA = 0.01
+
+elif GAIA_DATA_RELEASE == 4:
+    N_RVS_PX = 961
+    RVS_WAVE_MIN = 846
+    RVS_WAVE_MAX = 870
+    RVS_WAVE_DELTA = 0.025
 
 # Import settings (TODO: move to YAML settings file)
-MIN_SNR = 25
-MIN_PARALLAX_OVER_ERROR = 10
+MIN_SNR = 30
+MIN_PARALLAX_OVER_ERROR = 5
+RUWE_MAX = 1.1
 
 # Settings for applying cuts to the CMD
 DO_APPLY_CMD_LIMIS = True
 BP_RP_BOUNDS = (0.8, 2.5)
 M_G_BOUNDS = (-4, 4)
 
+# Gaia DR4 only
+FRAC_EMISSION_LINE_MAX = 0
+FRAC_DOUBLE_LINED_MAX = 0
+ASTROMETRIC_GOF_AL_MAX = 3
+
 # If True, we require stars to have been observed by *both* APOGEE and Gaia
 ONLY_KEEP_TARGETS_IN_APOGEE = False
+
+# Filenames to drop from the APOGEE fits file
+APOGEE_COLUMNS_TO_DROP = [
+    'GAIAEDR3_PARALLAX', 'GAIAEDR3_PARALLAX_ERROR', 'GAIAEDR3_PMRA',
+    'GAIAEDR3_PMRA_ERROR', 'GAIAEDR3_PMDEC', 'GAIAEDR3_PMDEC_ERROR',
+    'GAIAEDR3_PHOT_G_MEAN_MAG', 'GAIAEDR3_PHOT_BP_MEAN_MAG',
+    'GAIAEDR3_PHOT_RP_MEAN_MAG', 'GAIAEDR3_DR2_RADIAL_VELOCITY',
+    'GAIAEDR3_DR2_RADIAL_VELOCITY_ERROR', 'GAIAEDR3_R_MED_GEO',
+    'GAIAEDR3_R_LO_GEO', 'GAIAEDR3_R_HI_GEO', 'GAIAEDR3_R_MED_PHOTOGEO',
+    'GAIAEDR3_R_LO_PHOTOGEO', 'GAIAEDR3_R_HI_PHOTOGEO',]
 
 # -----------------------------------------------------------------------------
 # Functions
@@ -34,6 +62,9 @@ ONLY_KEEP_TARGETS_IN_APOGEE = False
 def read_single_rvs_csv(csv_fn, min_snr=None,):
     """Reads a single Gaia RVS CSV and returns the wavelengths, fluxes, sigmas,
     and an associated DataFrame.
+
+    This function is required for opening Gaia DR3 RVS spectra, which are
+    stored as csv.gz files.
 
     Parameters
     ----------
@@ -118,7 +149,7 @@ def read_all_rvs_csv(rvs_folder, min_snr=None,):
         Folder of Gaia RVS spectra in CSV form to import.
 
     min_snr: float
-            Minimum RVS spectrum SNR, below which we drop stars.
+        Minimum RVS spectrum SNR, below which we drop stars.
 
     Returns
     -------
@@ -143,6 +174,120 @@ def read_all_rvs_csv(rvs_folder, min_snr=None,):
     for csv_i, csv_fn in enumerate(tqdm(all_csvs, leave=False, desc=desc)):
         wave_1D, fluxes, e_fluxes, rvs_df = read_single_rvs_csv(
             csv_fn=csv_fn, min_snr=min_snr,)
+
+        fluxes_list.append(fluxes)
+        e_fluxes_list.append(e_fluxes)
+        rvs_df_list.append(rvs_df)
+
+    # Collate all arrays and dataframes
+    fluxes_2D = np.vstack(fluxes_list)
+    sigmas_2D = np.vstack(e_fluxes_list)
+    rvs_df = pd.concat(rvs_df_list)
+
+    return wave_1D, fluxes_2D, sigmas_2D, rvs_df
+
+
+def read_single_rvs_parquet(parquet_fn, selected_source_ids):
+    """Reads a single Gaia RVS parquet file and returns the wavelengths,
+    fluxes, sigmas, and an associated DataFrame. We use a set of provided Gaia 
+    source_ids to select only a subsample of all total stars. It is assumed
+    that this set already incorporates a SNR cut if required.
+
+    This function is required for opening Gaia DR4 RVS spectra, which are
+    stored as parquet files.
+
+    Parameters
+    ----------
+    parquet_fn: str
+        Filename of the parquet to import.
+
+    selected_source_ids: set of str
+        set() of str Gaia source_ids to accept from parquet_fn. Checking set
+        membership is much faster than a list.
+
+    Returns
+    -------
+    wave: 1D float array
+        Wavelength array for the RVS spectra.
+
+    fluxes, e_fluxes: 2D float array
+        Flux and uncertainty arrays for the RVS spectra, of shape 
+        [N_star, N_RVS_PX].
+
+    rvs_df: pandas DataFrame
+        DataFrame containing RVS info with columns ['source_id', 'solution_id',
+        'ra', 'dec', 'combined_transits', 'combined_ccds', 'deblended_ccds',
+        'rvs_snr'], of length [N_star].
+    """
+    # Import Gaia RVS parquet
+    rvs_df = pd.read_parquet(parquet_fn,)
+
+    # Convert source_id to str, set as index
+    rvs_sids = np.array([str(sid) for sid in rvs_df["source_id"].values])
+    rvs_df["source_id"] = rvs_sids
+    rvs_df.set_index("source_id", inplace=True)
+
+    # Continue only with the subsample of stars that pass our quality cuts,
+    # that is the set() of str source_ids.
+    is_selected = np.array([sid in selected_source_ids for sid in rvs_sids])
+    rvs_df = rvs_df[is_selected]
+
+    # Initalise numpy flux and uncertainty arrays
+    fluxes = np.stack(rvs_df["flux"])
+    e_fluxes = np.stack(rvs_df["flux_error"])
+
+    # Drop the now unnecessary str flux and error columns, as well as the two
+    # other array columns.
+    rvs_df.drop(
+        columns=["flux", "flux_error", "index", "combined_ccd_in_index"],
+        inplace=True)
+
+    # Construct wavelength scale
+    wave = np.arange(RVS_WAVE_MIN, RVS_WAVE_MAX+RVS_WAVE_DELTA, RVS_WAVE_DELTA)
+
+    return wave, fluxes, e_fluxes, rvs_df
+
+
+def read_all_rvs_parquets(rvs_folder, selected_source_ids,):
+    """Imports a folder of many Gaia RVS spectra parquet files, imports them
+    each separately via repeated calls to read_single_rvs_parquet, then
+    collates them together into a single DataFrame and set of wave/flux/sigma
+    arrays.
+
+    Any cuts are made using the provided set() of source_ids.
+
+    Parameters
+    ----------
+    rvs_folder: str
+        Folder of Gaia RVS spectra in CSV form to import.
+
+    selected_source_ids: set of str
+        set() of str Gaia source_ids to accept from parquet_fn. Checking set
+        membership is much faster than a list.
+
+    Returns
+    -------
+    wave_1D: 1D float array
+        Wavelength array of shape [n_px].
+
+    fluxes_2D, sigmas_2D: 2D float array
+        Gaia RVS flux and uncertainty arrays of shape [n_star, n_px].
+    """
+    # Locate all RVS files
+    path_wildcard = os.path.join(rvs_folder, "*.parquet")
+    all_parquets = glob(path_wildcard)
+    all_parquets.sort()
+
+    # Initialise interim lists to hold arrays and DataFrames from separate CSVs
+    fluxes_list = []
+    e_fluxes_list = []
+    rvs_df_list = []
+
+    desc = "Collating Gaia RVS parquet files"
+
+    for pq_i, pq_fn in enumerate(tqdm(all_parquets, leave=False, desc=desc)):
+        wave_1D, fluxes, e_fluxes, rvs_df = read_single_rvs_parquet(
+            parquet_fn=pq_fn, selected_source_ids=selected_source_ids,)
 
         fluxes_list.append(fluxes)
         e_fluxes_list.append(e_fluxes)
@@ -314,7 +459,72 @@ def remove_duplicates_from_apogee_dataframe(apogee_df,):
     return apogee_df_1x
 
 
-def save_to_new_apogee_fits(
+def write_table_to_existing_fits(fn, df, ext_name, ext_desc,):
+    """Appends a new (or updates an existing) fits Table HDU.
+
+    Parameters
+    ----------
+    fn: str
+        Filepath and name of the fits file.
+
+    df: pandas DataFrame
+        Pandas DataFrame to save as a new fits Table HDU.
+
+    ext_name, ext_desc: str
+        The name and description of the table extension.
+    """
+    with fits.open(fn, mode="update") as fits_file:
+        # Update table
+        if ext_name in fits_file:
+            astropy_tab = Table.from_pandas(df.reset_index())
+            #convert_1e20_to_nans(astropy_tab)
+
+            fits_tab = fits.BinTableHDU(astropy_tab)
+            fits_file[ext_name].data = fits_tab.data
+
+        # Save for the first time
+        else:
+            astropy_tab = Table.from_pandas(df.reset_index())
+            #convert_1e20_to_nans(astropy_tab)
+
+            fits_tab = fits.BinTableHDU(astropy_tab)
+            fits_tab.header["EXTNAME"] = (ext_name, ext_desc)
+            fits_file.append(fits_tab)
+        
+        fits_file.flush()
+
+
+def write_image_to_existing_fits(fn, data, ext_name, ext_desc,):
+    """Appends a new (or updates an existing) fits image HDU.
+
+    Parameters
+    ----------
+    fn: str
+        Filepath and name of the fits file.
+
+    data: numpy array
+        Array to save as a new fits image HDU.
+
+    ext_name, ext_desc: str
+        The name and description of the image extension.
+    """
+    with fits.open(fn, mode="update") as fits_file:
+        # Update image
+        if ext_name in fits_file:
+            fits_file[ext_name].data = data
+            fits_file.flush()
+
+        # Save image for the first time
+        else:
+            fits_img = fits.PrimaryHDU(data)
+
+            fits_img.header["EXTNAME"] = (ext_name, ext_desc)
+            fits_file.append(fits_img)
+        
+        fits_file.flush()
+ 
+
+def save_combined_fits(
     wave_1D,
     fluxes_2D,
     sigmas_2D,
@@ -345,41 +555,41 @@ def save_to_new_apogee_fits(
     fn_base: string, default: 'rvs_spectra'
         Base string of filename.
 
-    path: strin, default: 'spectra'
+    path: string, default: 'spectra'
         Path to save the fits file to.
     """
-    # Intialise HDU List
-    hdu = fits.HDUList()
-
     # Sanity checking
     assert wave_1D.size == sigmas_2D.shape[1]
     assert fluxes_2D.shape == sigmas_2D.shape
     assert fluxes_2D.shape[0] == dataframe.shape[0]
 
+    # To prevent memory issues, we want to add to and save the fits file one
+    # HDU at a time. We start with the wavelength scale, which initialises the
+    # fits file.
+    save_path = os.path.join(path, "{}_{}.fits".format(fn_base, label))
+
     # HDU 1: wavelength scale
+    hdu = fits.HDUList()
     wave_img =  fits.PrimaryHDU(wave_1D)
     wave_img.header["EXTNAME"] = ("WAVE_RVS", "Gaia RVS wavelength scale.")
+   
     hdu.append(wave_img)
-
-    # HDU 2: RVS flux values
-    spec_img =  fits.PrimaryHDU(fluxes_2D)
-    spec_img.header["EXTNAME"] = ("SPEC_RVS", "Gaia RVS fluxes.")
-    hdu.append(spec_img)
-
-    # HDU 3: RVS flux uncertainties
-    e_spec_img =  fits.PrimaryHDU(sigmas_2D)
-    e_spec_img.header["EXTNAME"] = ("SIGMA_RVS", "Gaia RVS uncertainties.")
-    hdu.append(e_spec_img)
-
-    # HDU 4: table of Gaia + APOGEE information
-    obs_tab = fits.BinTableHDU(Table.from_pandas(dataframe.reset_index()))
-    obs_tab.header["EXTNAME"] = ("OBS_TAB", "Dataframe of Gaia/APOGEE info.")
-    hdu.append(obs_tab)
-    
-    # Done, save
-    save_path = os.path.join(path, "{}_{}.fits".format(fn_base, label))
     hdu.writeto(save_path, overwrite=True)
 
+    # Now go one by one for each of the other HDUs
+    # HDU 2: RVS flux values
+    write_image_to_existing_fits(
+        save_path, fluxes_2D, "SPEC_RVS", "Gaia RVS fluxes.")
+
+    # HDU 3: RVS flux uncertainties
+    write_image_to_existing_fits(
+        save_path, sigmas_2D, "SIGMA_RVS", "Gaia RVS uncertainties.")
+
+    # HDU 4: table of Gaia + APOGEE information
+    write_table_to_existing_fits(
+        save_path, dataframe, "OBS_TAB", "Dataframe of Gaia/APOGEE info.")
+
+    
 # -----------------------------------------------------------------------------
 # Main body
 # -----------------------------------------------------------------------------
@@ -394,29 +604,132 @@ if machine == "future":
     vb21_gc_membership_fn = "data/vb21.fits"
 
 elif machine == "motley.anu.edu.au":
-    rvs_folder = "/priv/mulga2/arains/gaia_rvs/"
-    gaia_fits_fn = "/priv/mulga2/arains/gaia_rvs/all_rvs-result.fits"
+    if GAIA_DATA_RELEASE == 3:
+        rvs_folder = "/priv/mulga2/arains/gaia_rvs/"
+        gaia_fits_fn = "/priv/mulga2/arains/gaia_rvs/all_rvs-result.fits"
+        fits_save_path = "/priv/mulga2/arains/gaia_rvs/"
+
+    elif GAIA_DATA_RELEASE == 4:
+        rvs_folder = "/priv/mulga2/arains/gaia_rvs_dr4/"
+        gaia_fits_fn = \
+           "/priv/mulga2/arains/gaia_rvs_dr4/gaia_dr4_rvs_join_snr_gte_25.fits"
+        fits_save_path = "/priv/mulga2/arains/gaia_rvs_dr4/"
+
     apogee_fits_fn = \
         "/priv/mulga2/arains/gaia_rvs/allStarLite-dr17-synspec_rev1.fits"
-    fits_save_path = "/priv/mulga2/arains/gaia_rvs/"
     vb21_gc_membership_fn = "/priv/mulga2/arains/gaia_rvs/vb21.fits"
 
-# Import the spectra
-print("Ingesting Gaia RVS spectra...")
-wave, fluxes, e_fluxes, rvs_df = read_all_rvs_csv(rvs_folder, min_snr=MIN_SNR)
-
 # -----------------------------------------------------------------------------
-# Gaia crossmatch
+# Import main Gaia source catalogue and do quality cuts
 # -----------------------------------------------------------------------------
 # Import Gaia data, convert to pandas DataFrame
 with fits.open(gaia_fits_fn, mode="readonly") as fits_file:
+    print("Importing Gaia all-source...")
     gaia_tab = Table(fits_file["votable"].data)
     gaia_df = gaia_tab.to_pandas().astype(dtype={"source_id":str})
     gaia_df.set_index("source_id", inplace=True)
 
-print("Crossmatching Gaia...")
-# Crossmatch spectra with main Gaia catalogue
-gaia_df_cm = rvs_df.join(other=gaia_df, on="source_id", rsuffix="_2")
+#-----------------------------------
+# Remove duplicates
+#-----------------------------------
+# A source might have been merged into one star, or split into multiple, across
+# Gaia DR3 and DR4. This means that the crossmatch with the neighbour catalogue
+# on the Gaia archive will produce duplicate rows stemming from these cases.
+# While there is likely a better long-term solution than just removing these
+# duplicates, our HACK for now is to do simply that for convenience.
+if GAIA_DATA_RELEASE == 4:
+    print("Removing duplicates in Gaia DR4...")
+    counter_source_id_dr4 = Counter(gaia_df.index.values)
+    has_dup_dr4_id = np.array([
+        counter_source_id_dr4[sid] > 1 for sid in gaia_df.index.values])
+
+    counter_source_id_dr3 = Counter(gaia_df["dr3_source_id"].values)
+    has_dup_dr3_id = np.array([
+            counter_source_id_dr3[sid] > 1 
+            for sid in gaia_df["dr3_source_id"].values])
+
+    has_cross_dr_source_id_confusion = np.logical_or(
+        has_dup_dr4_id, has_dup_dr3_id)
+else:
+    has_cross_dr_source_id_confusion = np.full(gaia_df.shape[0], False)
+
+#-----------------------------------
+# Add in extra columns
+#-----------------------------------
+# Compute distance and M_G, TODO: use Bailer-Jones distances
+dist = 1000 / gaia_df["parallax"].values
+e_dist = gaia_df["parallax_error"].values
+M_G = gaia_df["phot_g_mean_mag"].values - 5*np.log10(dist/10)
+BP_RP = gaia_df["bp_rp"].values 
+
+# Create new columns to add back to DataFrame
+new_cols = [
+    pd.Series(dist, index=gaia_df.index, name="dist"),
+    pd.Series(e_dist, index=gaia_df.index, name="e_dist"),
+    pd.Series(M_G, index=gaia_df.index, name="M_G"),]
+
+#-----------------------------------
+# [Optional] CMD cut
+#-----------------------------------
+print("Making quality cuts...")
+# [Optional] Apply cuts in BP-RP - M_G space
+if DO_APPLY_CMD_LIMIS:
+    within_BP_RP_lims = np.logical_and(
+        BP_RP > BP_RP_BOUNDS[0], BP_RP < BP_RP_BOUNDS[1])
+
+    within_M_G_lims = np.logical_and(
+        M_G > M_G_BOUNDS[0], M_G < M_G_BOUNDS[1])
+
+else:
+    within_BP_RP_lims = np.full(gaia_df.shape[0], True)
+    within_M_G_lims = np.full(gaia_df.shape[0], True)
+
+#-----------------------------------
+# [Optional] Quality cuts
+#-----------------------------------
+has_good_plx = \
+    gaia_df["parallax_over_error"].values > MIN_PARALLAX_OVER_ERROR
+
+has_good_ruwe = gaia_df["ruwe"].values < RUWE_MAX
+
+# Gaia DR4 specific cuts
+if GAIA_DATA_RELEASE == 4:
+    has_threshold_rvs_SNR = gaia_df["rvs_spec_sig_to_noise"].values >= MIN_SNR
+
+    below_emission_threshold = \
+        gaia_df["fraction_emission_lines"].values <= FRAC_EMISSION_LINE_MAX
+
+    below_double_lined_threshold = \
+        gaia_df["fraction_double_lined"].values <= FRAC_DOUBLE_LINED_MAX
+
+    below_astrometric_gof_threshold = \
+        gaia_df["astrometric_gof_al"].values < ASTROMETRIC_GOF_AL_MAX
+
+# Default to True if not using DR4
+else:
+    has_threshold_rvs_SNR = np.full(len(gaia_df), True)
+    below_emission_threshold = np.full(len(gaia_df), True)
+    below_double_lined_threshold = np.full(len(gaia_df), True)
+    below_astrometric_gof_threshold = np.full(len(gaia_df), True)
+
+# Create a combined mask
+star_is_selected = np.all(
+    [~has_cross_dr_source_id_confusion,
+     within_BP_RP_lims,
+     within_M_G_lims,
+     has_threshold_rvs_SNR,
+     has_good_plx,
+     has_good_ruwe,
+     below_emission_threshold,
+     below_double_lined_threshold,
+     below_astrometric_gof_threshold,], axis=0)
+
+n_selected = np.sum(star_is_selected)
+print("{:0.0f}/{:0.0f} ({:0.2f}%) of stars selected".format(
+    n_selected, len(gaia_df), n_selected/len(gaia_df)*100,))
+
+# Add in new columns and mask the result
+gaia_df = pd.concat([gaia_df]+new_cols, axis=1)[star_is_selected]
 
 #-----------------------------------
 # Crossmatch with Vasiliev & Baumgardt 2021 GC membership
@@ -433,56 +746,37 @@ with fits.open(vb21_gc_membership_fn, mode="readonly") as fits_file:
     vb21_df = vb21_df[cols_dict.keys()]
     vb21_df.rename(columns=cols_dict, inplace=True)
 
-# Crossmatch
-gaia_df_cm = gaia_df_cm.join(other=vb21_df, on="source_id",)
+# Crossmatch, TODO: FIX GAIA DR3 vs DR4, currently this only works for stars
+# where source_id DR3 = DR4.
+gaia_df = gaia_df.join(other=vb21_df, on="source_id",)
 
 #-----------------------------------
 # TODO: crossmatch with Bailer-Jones
 #-----------------------------------
 pass
 
-#-----------------------------------
-# Add in extra columns
-#-----------------------------------
-# Compute distance and M_G, TODO: use Bailer-Jones distances
-dist = 1000 / gaia_df_cm["parallax"].values
-e_dist = gaia_df_cm["parallax_error"].values
-M_G = gaia_df_cm["phot_g_mean_mag"].values - 5*np.log10(dist/10)
-BP_RP = gaia_df_cm["bp_rp"].values 
+# -----------------------------------------------------------------------------
+# Import the spectra
+# -----------------------------------------------------------------------------
+print("Ingesting Gaia RVS spectra...")
+# For Gaia DR3 we import all RVS spectra, but do then do a SNR cut on import.
+if GAIA_DATA_RELEASE == 3:
+    wave, fluxes, e_fluxes, rvs_df = \
+        read_all_rvs_csv(rvs_folder, min_snr=MIN_SNR)
 
-# Create new columns to add back to DataFrame
-new_cols = [
-    pd.Series(dist, index=gaia_df_cm.index, name="dist"),
-    pd.Series(e_dist, index=gaia_df_cm.index, name="e_dist"),
-    pd.Series(M_G, index=gaia_df_cm.index, name="M_G"),]
+    fluxes_2D = fluxes[star_is_selected,:]
+    sigmas_2D = e_fluxes[star_is_selected,:]
 
-#-----------------------------------
-# Quality and [Optional] Sample cuts
-#-----------------------------------
-# [Optional] Apply cuts in BP-RP - M_G space
-if DO_APPLY_CMD_LIMIS:
-    within_BP_RP_lims = np.logical_and(
-        BP_RP > BP_RP_BOUNDS[0], BP_RP < BP_RP_BOUNDS[1])
+# For Gaia DR4 we instead pass our set of 'accepted' source_ids that have
+# already passed our quality cuts, and continue with only those stars.
+elif GAIA_DATA_RELEASE == 4:
+    selected_source_ids = set(gaia_df.index.values)
+    wave, fluxes_2D, sigmas_2D, rvs_df = \
+        read_all_rvs_parquets(rvs_folder, selected_source_ids)
 
-    within_M_G_lims = np.logical_and(
-        M_G > M_G_BOUNDS[0], M_G < M_G_BOUNDS[1])
-
-else:
-    within_BP_RP_lims = np.full(gaia_df_cm.shape[0], True)
-    within_M_G_lims = np.full(gaia_df_cm.shape[0], True)
-
-# Parallax quality cut
-has_good_plx = \
-    gaia_df_cm["parallax_over_error"].values > MIN_PARALLAX_OVER_ERROR
-
-# Create a combined mask
-star_is_selected = np.all(
-    [has_good_plx, within_BP_RP_lims, within_M_G_lims], axis=0)
-
-# Add in newly computed coclumns and mask the result
-gaia_df_cm = pd.concat([gaia_df_cm]+new_cols, axis=1)[star_is_selected]
-fluxes_2D = fluxes[star_is_selected,:]
-sigmas_2D = e_fluxes[star_is_selected,:]
+print("Crossmatching Gaia...")
+# Crossmatch spectra with main Gaia catalogue
+gaia_df_cm = rvs_df.join(other=gaia_df, on="source_id", rsuffix="_2")
 
 # -----------------------------------------------------------------------------
 # APOGEE import
@@ -492,6 +786,8 @@ print("Importing and preparing APOGEE data...")
 
 apogee_df = import_apogee_fits(apogee_fits_fn)
 
+apogee_df.drop(columns=APOGEE_COLUMNS_TO_DROP, inplace=True)
+
 apogee_df_1x = remove_duplicates_from_apogee_dataframe(apogee_df)
 
 # -----------------------------------------------------------------------------
@@ -499,22 +795,27 @@ apogee_df_1x = remove_duplicates_from_apogee_dataframe(apogee_df)
 # -----------------------------------------------------------------------------
 print("Crossmatching Gaia x APOGEE...")
 # Crossmatch spectra with APOGEE catalogue
+# TODO: for Gaia DR4 this only crossmatches targets where the source_id did not
+# change across releases. This should instead use the DR4-DR3 neighbour column.
 apogee_df_cm = gaia_df_cm.join(
     other=apogee_df_1x, on="source_id", rsuffix="_2")
 
-# [Optional] Apply quality cuts
+# [Optional] Opt to keep onlt the subsample of stars with APOGEE data.
 if ONLY_KEEP_TARGETS_IN_APOGEE:
+    # Compute mask
     keep_mask = ~np.isnan(apogee_df_cm["FE_H"].values)
+
+    # Apply mask
+    gaia_df_cut = apogee_df_cm[keep_mask]
+    fluxes_2D = fluxes_2D[keep_mask,:]
+    sigmas_2D = sigmas_2D[keep_mask,:]
+
 else:
-    keep_mask = np.full(apogee_df_cm.shape[0], True)
+    gaia_df_cut = apogee_df_cm
 
-gaia_df_cut = apogee_df_cm[keep_mask]
-
-# Apply to fluxes
-fluxes_2D = fluxes_2D[keep_mask,:]
-sigmas_2D = sigmas_2D[keep_mask,:]
-
+# -----------------------------------------------------------------------------
 # Save
-label = "APOGEE_DR17_SNR{}".format(MIN_SNR)
-save_to_new_apogee_fits(
-    wave,fluxes_2D, sigmas_2D, gaia_df_cut, path=fits_save_path, label=label,)
+# -----------------------------------------------------------------------------
+label = "APOGEE_DR17_GAIA_DR{}_SNR{}".format(GAIA_DATA_RELEASE, MIN_SNR)
+save_combined_fits(
+    wave, fluxes_2D, sigmas_2D, gaia_df_cut, path=fits_save_path, label=label,)
